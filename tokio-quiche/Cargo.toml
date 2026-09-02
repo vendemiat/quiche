@@ -122,7 +122,7 @@ tokio-util = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
-domain = { version = "0.11", default-features = false }
+domain = { version = "0.11", default-features = false, features = ["std"] }
 assert_matches = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 env_logger = { workspace = true }
@@ -134,7 +134,7 @@ regex = { workspace = true }
 rstest = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3"
-tokio = { workspace = true, features = ["time", "test-util", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["net", "time", "test-util", "rt-multi-thread"] }
 url = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
