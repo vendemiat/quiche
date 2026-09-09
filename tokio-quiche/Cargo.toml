@@ -122,7 +122,7 @@ tokio-util = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
-domain = { version = "0.11", default-features = false, features = ["std"] }
+domain = { version = "0.11", default-features = false, features = ["bytes", "rand", "std"] }
 assert_matches = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 env_logger = { workspace = true }
