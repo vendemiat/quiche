@@ -150,3 +150,8 @@ windows-sys = { version = "0.59", features = [
   "Win32_Networking_WinSock",
   "Win32_System_IO",
 ] }
+
+[[example]]
+name = "doq-tokio-server"
+path = "examples/doq-tokio-server/main.rs"
+required-features = ["doq"]
