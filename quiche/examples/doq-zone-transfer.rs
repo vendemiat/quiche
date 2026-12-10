@@ -380,10 +380,10 @@ fn main() {
                 // of this loop uses `stream_end` to stop reading after `item`
                 // is handled.
                 let stream_end =
-                    matches!(item, ClientRead::Finished | ClientRead::Reset(_));
+                    matches!(item, DoqResponse::Finished | DoqResponse::Reset(_));
 
                 let is_fin = match item {
-                    ClientRead::Response(data) => {
+                    DoqResponse::Message(data) => {
                         if let Some(transfer) =
                             active_transfers.get_mut(&stream_id)
                         {
@@ -409,8 +409,8 @@ fn main() {
                         }
                         false
                     },
-                    ClientRead::Finished => true,
-                    ClientRead::Reset(code) => {
+                    DoqResponse::Finished => true,
+                    DoqResponse::Reset(code) => {
                         error!("AXFR stream {} was reset: {}", stream_id, code);
                         if let Some(transfer) =
                             active_transfers.get_mut(&stream_id)

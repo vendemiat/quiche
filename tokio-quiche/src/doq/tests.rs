@@ -75,11 +75,11 @@ async fn query_event_and_response_roundtrip() {
 
     assert_eq!(
         helper.peer_next(),
-        Ok((stream_id, doq::ClientRead::Response(b"world".to_vec())))
+        Ok((stream_id, doq::DoqResponse::Message(b"world".to_vec())))
     );
     assert_eq!(
         helper.peer_next(),
-        Ok((stream_id, doq::ClientRead::Finished))
+        Ok((stream_id, doq::DoqResponse::Finished))
     );
     assert_eq!(helper.peer_next(), Err(doq::Error::Done));
 }
@@ -132,11 +132,11 @@ async fn zero_rtt_query_event_and_response_roundtrip() {
 
     assert_eq!(
         helper.peer_next(),
-        Ok((stream_id, doq::ClientRead::Response(b"response".to_vec())))
+        Ok((stream_id, doq::DoqResponse::Message(b"response".to_vec())))
     );
     assert_eq!(
         helper.peer_next(),
-        Ok((stream_id, doq::ClientRead::Finished))
+        Ok((stream_id, doq::DoqResponse::Finished))
     );
     assert_eq!(helper.peer_next(), Err(doq::Error::Done));
     assert!(responder.closed().now_or_never().is_some());
@@ -162,12 +162,12 @@ async fn multi_response_zone_transfer() {
     for chunk in [&b"r1"[..], &b"r2"[..], &b"r3"[..]] {
         assert_eq!(
             helper.peer_next(),
-            Ok((stream_id, doq::ClientRead::Response(chunk.to_vec())))
+            Ok((stream_id, doq::DoqResponse::Message(chunk.to_vec())))
         );
     }
     assert_eq!(
         helper.peer_next(),
-        Ok((stream_id, doq::ClientRead::Finished))
+        Ok((stream_id, doq::DoqResponse::Finished))
     );
 }
 
@@ -232,11 +232,11 @@ async fn concurrent_out_of_order_responses() {
 
     assert_eq!(
         helper.peer_next(),
-        Ok((stream_q2, doq::ClientRead::Response(b"resp-q2".to_vec())))
+        Ok((stream_q2, doq::DoqResponse::Message(b"resp-q2".to_vec())))
     );
     assert_eq!(
         helper.peer_next(),
-        Ok((stream_q2, doq::ClientRead::Finished))
+        Ok((stream_q2, doq::DoqResponse::Finished))
     );
 
     responder_q1
@@ -247,11 +247,11 @@ async fn concurrent_out_of_order_responses() {
 
     assert_eq!(
         helper.peer_next(),
-        Ok((stream_q1, doq::ClientRead::Response(b"resp-q1".to_vec())))
+        Ok((stream_q1, doq::DoqResponse::Message(b"resp-q1".to_vec())))
     );
     assert_eq!(
         helper.peer_next(),
-        Ok((stream_q1, doq::ClientRead::Finished))
+        Ok((stream_q1, doq::DoqResponse::Finished))
     );
 }
 
@@ -350,7 +350,7 @@ async fn client_reset_before_query_completes_is_noop() {
     helper.advance_and_run_loop().unwrap();
     assert_eq!(
         helper.peer_next(),
-        Ok((stream_id, doq::ClientRead::Response(b"ok".to_vec())))
+        Ok((stream_id, doq::DoqResponse::Message(b"ok".to_vec())))
     );
 }
 
@@ -497,11 +497,11 @@ async fn reset_after_complete_query_fin_is_not_observed() {
     helper.advance_and_run_loop().unwrap();
     assert_eq!(
         helper.peer_next(),
-        Ok((stream_id, doq::ClientRead::Response(b"resp".to_vec())))
+        Ok((stream_id, doq::DoqResponse::Message(b"resp".to_vec())))
     );
     assert_eq!(
         helper.peer_next(),
-        Ok((stream_id, doq::ClientRead::Finished))
+        Ok((stream_id, doq::DoqResponse::Finished))
     );
     assert!(responder.closed().now_or_never().is_some());
 }
@@ -569,7 +569,7 @@ async fn message_too_large_resets_stream() {
         helper.peer_next(),
         Ok((
             stream_id,
-            doq::ClientRead::Reset(DoqError::InternalError.to_wire())
+            doq::DoqResponse::Reset(DoqError::InternalError.to_wire())
         ))
     );
     assert!(responder.closed().now_or_never().is_some());
@@ -694,7 +694,7 @@ async fn partial_write_parks_and_flushes_on_writable() {
 
         loop {
             match helper.peer_next() {
-                Ok((id, doq::ClientRead::Response(data))) => {
+                Ok((id, doq::DoqResponse::Message(data))) => {
                     assert_eq!(id, stream_id);
                     assert!(
                         got_response.is_none(),
@@ -702,7 +702,7 @@ async fn partial_write_parks_and_flushes_on_writable() {
                     );
                     got_response = Some(data);
                 },
-                Ok((id, doq::ClientRead::Finished)) => {
+                Ok((id, doq::DoqResponse::Finished)) => {
                     assert_eq!(id, stream_id);
                     // Finished is emitted once, after all response bytes drain.
                     got_finished = true;
@@ -738,7 +738,7 @@ async fn responder_reset_sends_reset_stream() {
         helper.peer_next(),
         Ok((
             stream_id,
-            doq::ClientRead::Reset(DoqError::RequestCancelled.to_wire())
+            doq::DoqResponse::Reset(DoqError::RequestCancelled.to_wire())
         ))
     );
     assert!(responder.closed().now_or_never().is_some());
@@ -762,7 +762,7 @@ async fn dropped_responder_without_final_call_resets_stream() {
         helper.peer_next(),
         Ok((
             stream_id,
-            doq::ClientRead::Reset(DoqError::InternalError.to_wire())
+            doq::DoqResponse::Reset(DoqError::InternalError.to_wire())
         ))
     );
 }

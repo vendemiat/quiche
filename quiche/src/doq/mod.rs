@@ -133,10 +133,10 @@
 //! ```
 //!
 //! On the client, call [`Connection::recv_response`] for the stream of each
-//! [`Event::Data`]. It returns one [`ClientRead`] item per call. Call it
+//! [`Event::Data`]. It returns one [`DoqResponse`] item per call. Call it
 //! until it returns [`Error::Done`], which re-arms [`Event::Data`] for that
-//! stream. [`ClientRead::Finished`] ends the response stream.
-//! [`ClientRead::Reset`] reports a peer reset. One query can receive several
+//! stream. [`DoqResponse::Finished`] ends the response stream.
+//! [`DoqResponse::Reset`] reports a peer reset. One query can receive several
 //! responses. The application decides whether that response sequence is valid
 //! for the DNS transaction. Stop calling it to apply backpressure. The
 //! unread bytes stay in QUIC under flow control:
@@ -147,7 +147,7 @@
 //! fn read_stream(
 //!     connection: &mut doq::Connection, transport: &mut quiche::Connection,
 //!     stream_id: u64,
-//! ) -> doq::Result<Vec<doq::ClientRead>> {
+//! ) -> doq::Result<Vec<doq::DoqResponse>> {
 //!     let mut items = Vec::new();
 //!     loop {
 //!         match connection.recv_response(transport, stream_id) {
@@ -218,7 +218,7 @@
 //!
 //! If a client no longer needs a response, call [`Connection::cancel_query`].
 //! To abandon a tracked transaction, call [`Connection::reset_stream`].
-//! [`Event::Reset`] on a server and [`ClientRead::Reset`] on a client carry
+//! [`Event::Reset`] on a server and [`DoqResponse::Reset`] on a client carry
 //! the peer's raw error code; application code decides how to report it. A
 //! server observes peer stops through response writes or
 //! flushes. The transport can suppress a reset after the complete query and
@@ -249,8 +249,8 @@ use std::io::Write;
 
 mod connection;
 
-pub use connection::ClientRead;
 pub use connection::Connection;
+pub use connection::DoqResponse;
 pub use connection::Error;
 pub use connection::Event;
 pub use connection::Result;

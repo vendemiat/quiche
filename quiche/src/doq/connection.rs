@@ -162,7 +162,7 @@ pub enum Event {
     Data,
 
     /// The peer reset the stream (`RESET_STREAM`). Server-role `Connection`
-    /// only. The client role reports a reset as [`ClientRead::Reset`]. The
+    /// only. The client role reports a reset as [`DoqResponse::Reset`]. The
     /// raw wire error code is passed through unmapped. A caller that needs
     /// the unknown-code mapping in [RFC 9250, Section 4.3.4] must do it
     /// itself.
@@ -175,12 +175,12 @@ pub enum Event {
 /// [`Connection::recv_response`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum ClientRead {
+pub enum DoqResponse {
     /// A complete DNS response message, with the 2-octet length prefix
     /// already stripped. A zone-transfer stream carries several messages.
-    /// Each message is one item, followed by a single [`ClientRead::Finished`]
+    /// Each message is one item, followed by a single [`DoqResponse::Finished`]
     /// after STREAM FIN.
-    Response(Vec<u8>),
+    Message(Vec<u8>),
 
     /// The server finished sending responses on this stream. The stream state
     /// is dropped.
@@ -227,7 +227,7 @@ struct StreamState {
     is_local: bool,
 
     /// Whether at least one DNS message has been surfaced on this stream:
-    /// [`Event::Query`] on a server, [`ClientRead::Response`] on a client.
+    /// [`Event::Query`] on a server, [`DoqResponse::Message`] on a client.
     /// This latches, and is never cleared once set: a zone-transfer stream
     /// sets it on its first response and keeps it set across the rest.
     ///
@@ -912,9 +912,9 @@ impl Connection {
     /// Reads at most one item from a query stream the client-role
     /// `Connection` opened.
     ///
-    /// Returns [`ClientRead::Response`] for each complete response message,
-    /// then [`ClientRead::Finished`] after STREAM FIN, or
-    /// [`ClientRead::Reset`] if the peer reset the stream. Returns
+    /// Returns [`DoqResponse::Message`] for each complete response message,
+    /// then [`DoqResponse::Finished`] after STREAM FIN, or
+    /// [`DoqResponse::Reset`] if the peer reset the stream. Returns
     /// `Err(Error::Done)` when no complete item is available yet. That also
     /// re-arms the [`Event::Data`] readiness event for the stream. Call this
     /// until it returns `Err(Error::Done)`, `Finished`, or `Reset`.
@@ -950,7 +950,7 @@ impl Connection {
     /// [RFC 9250, Section 4.3.3]: https://datatracker.ietf.org/doc/html/rfc9250#section-4.3.3
     pub fn recv_response<F: BufFactory>(
         &mut self, conn: &mut crate::Connection<F>, stream_id: u64,
-    ) -> Result<ClientRead> {
+    ) -> Result<DoqResponse> {
         if self.is_server {
             return Err(Error::ClientOnly);
         }
@@ -991,7 +991,7 @@ impl Connection {
     /// closes it.
     fn read_response<F: BufFactory>(
         &mut self, conn: &mut crate::Connection<F>, stream_id: u64,
-    ) -> Result<ClientRead> {
+    ) -> Result<DoqResponse> {
         // After FIN the transport may have collected the stream, so its send
         // side can no longer be probed.
         match self.streams.get(&stream_id) {
@@ -1012,7 +1012,7 @@ impl Connection {
 
             Err(crate::Error::StreamReset(error)) => {
                 self.streams.remove(&stream_id);
-                return Ok(ClientRead::Reset(error));
+                return Ok(DoqResponse::Reset(error));
             },
 
             Err(e) => return Err(e.into()),
@@ -1020,7 +1020,7 @@ impl Connection {
 
         if state.message_complete() {
             state.event_triggered = true;
-            return Ok(ClientRead::Response(state.take_message()));
+            return Ok(DoqResponse::Message(state.take_message()));
         }
 
         if !state.fin_received {
@@ -1048,7 +1048,7 @@ impl Connection {
         }
 
         self.streams.remove(&stream_id);
-        Ok(ClientRead::Finished)
+        Ok(DoqResponse::Finished)
     }
 
     /// Server-role stream classification and reassembly. Reads and
@@ -1264,7 +1264,7 @@ mod tests {
     fn read_stream_items(
         client: &mut Connection, transport: &mut crate::Connection,
         stream_id: u64,
-    ) -> Vec<ClientRead> {
+    ) -> Vec<DoqResponse> {
         let mut items = Vec::new();
 
         loop {
@@ -1272,7 +1272,7 @@ mod tests {
                 Ok(item) => {
                     let terminal = matches!(
                         item,
-                        ClientRead::Finished | ClientRead::Reset(_)
+                        DoqResponse::Finished | DoqResponse::Reset(_)
                     );
                     items.push(item);
 
@@ -1342,9 +1342,9 @@ mod tests {
             let items =
                 read_stream_items(&mut client, &mut pipe.client, stream_id);
             assert_eq!(items.len(), 2);
-            assert_eq!(items[1], ClientRead::Finished);
+            assert_eq!(items[1], DoqResponse::Finished);
             match items.into_iter().next() {
-                Some(ClientRead::Response(data)) =>
+                Some(DoqResponse::Message(data)) =>
                     responses.push((stream_id, data)),
                 item => panic!("unexpected item: {item:?}"),
             }
@@ -1666,7 +1666,7 @@ mod tests {
     }
 
     #[test]
-    fn server_reset_on_opened_query_surfaces_as_client_read() {
+    fn server_reset_on_opened_query_surfaces_as_doq_response() {
         let mut config = doq_config();
         let mut pipe = Pipe::with_config(&mut config).unwrap();
         pipe.handshake().unwrap();
@@ -1683,7 +1683,7 @@ mod tests {
         assert_eq!(client.poll(&mut pipe.client), Ok((0, Event::Data)));
         assert_eq!(
             client.recv_response(&mut pipe.client, 0),
-            Ok(ClientRead::Reset(42))
+            Ok(DoqResponse::Reset(42))
         );
 
         // The reset is delivered once and the stream state is dropped.
@@ -2096,15 +2096,15 @@ mod tests {
             pipe.advance().unwrap();
             items.extend(read_stream_items(&mut client, &mut pipe.client, 0));
 
-            if items.last() == Some(&ClientRead::Finished) {
+            if items.last() == Some(&DoqResponse::Finished) {
                 break;
             }
         }
 
         assert_eq!(sent, wire.len());
         assert_eq!(items, vec![
-            ClientRead::Response(response),
-            ClientRead::Finished
+            DoqResponse::Message(response),
+            DoqResponse::Finished
         ]);
     }
 
@@ -2131,8 +2131,8 @@ mod tests {
         }
 
         assert_eq!(read_stream_items(&mut client, &mut pipe.client, 0), vec![
-            ClientRead::Response(b"answer".to_vec()),
-            ClientRead::Finished
+            DoqResponse::Message(b"answer".to_vec()),
+            DoqResponse::Finished
         ]);
     }
 
@@ -2149,9 +2149,9 @@ mod tests {
 
         assert_eq!(client.poll(&mut pipe.client), Ok((0, Event::Data)));
         assert_eq!(read_stream_items(&mut client, &mut pipe.client, 0), vec![
-            ClientRead::Response(b"answer".to_vec()),
-            ClientRead::Response(Vec::new()),
-            ClientRead::Finished
+            DoqResponse::Message(b"answer".to_vec()),
+            DoqResponse::Message(Vec::new()),
+            DoqResponse::Finished
         ]);
         assert!(pipe.client.local_error().is_none());
     }
@@ -2237,12 +2237,12 @@ mod tests {
         for answer in [b"answer 1", b"answer 2", b"answer 3"] {
             assert_eq!(
                 client.recv_response(&mut pipe.client, 0),
-                Ok(ClientRead::Response(answer.to_vec()))
+                Ok(DoqResponse::Message(answer.to_vec()))
             );
         }
         assert_eq!(
             client.recv_response(&mut pipe.client, 0),
-            Ok(ClientRead::Finished)
+            Ok(DoqResponse::Finished)
         );
         assert_eq!(
             client.recv_response(&mut pipe.client, 0),
@@ -2326,7 +2326,7 @@ mod tests {
         assert_eq!(client.poll(&mut pipe.client), Ok((0, Event::Data)));
         assert_eq!(
             client.recv_response(&mut pipe.client, 0),
-            Ok(ClientRead::Reset(42))
+            Ok(DoqResponse::Reset(42))
         );
     }
 
@@ -2472,11 +2472,11 @@ mod tests {
         assert_eq!(client.poll(&mut pipe.client), Ok((0, Event::Data)));
         assert_eq!(
             client.recv_response(&mut pipe.client, 0),
-            Ok(ClientRead::Response(b"world".to_vec()))
+            Ok(DoqResponse::Message(b"world".to_vec()))
         );
         assert_eq!(
             client.recv_response(&mut pipe.client, 0),
-            Ok(ClientRead::Finished)
+            Ok(DoqResponse::Finished)
         );
 
         // The transaction is complete; a second response is now unknown.
@@ -2516,7 +2516,7 @@ mod tests {
     fn drain_response(
         pipe: &mut Pipe, server: &mut Connection, client: &mut Connection,
         stream_id: u64,
-    ) -> Vec<ClientRead> {
+    ) -> Vec<DoqResponse> {
         let mut items = Vec::new();
         let mut iterations = 0;
 
@@ -2586,8 +2586,8 @@ mod tests {
 
         assert!(!server.send_pending(0));
         assert_eq!(events, vec![
-            ClientRead::Response(body),
-            ClientRead::Finished,
+            DoqResponse::Message(body),
+            DoqResponse::Finished,
         ]);
         assert_eq!(client.poll(&mut pipe.client), Err(Error::Done));
     }
@@ -2634,8 +2634,8 @@ mod tests {
 
         assert!(!server.send_pending(0));
         assert_eq!(events, vec![
-            ClientRead::Response(body),
-            ClientRead::Finished,
+            DoqResponse::Message(body),
+            DoqResponse::Finished,
         ]);
         assert_eq!(client.poll(&mut pipe.client), Err(Error::Done));
     }
@@ -2716,10 +2716,10 @@ mod tests {
 
         assert!(!server.send_pending(0));
         assert_eq!(events, vec![
-            ClientRead::Response(body1),
-            ClientRead::Response(body2),
-            ClientRead::Response(body3),
-            ClientRead::Finished,
+            DoqResponse::Message(body1),
+            DoqResponse::Message(body2),
+            DoqResponse::Message(body3),
+            DoqResponse::Finished,
         ]);
         assert_eq!(client.poll(&mut pipe.client), Err(Error::Done));
     }
@@ -2764,13 +2764,13 @@ mod tests {
         // A read that returns an item does not re-arm the event.
         assert_eq!(
             client.recv_response(&mut pipe.client, 0),
-            Ok(ClientRead::Response(b"answer 1".to_vec()))
+            Ok(DoqResponse::Message(b"answer 1".to_vec()))
         );
         assert_eq!(client.poll(&mut pipe.client), Err(Error::Done));
 
         assert_eq!(
             client.recv_response(&mut pipe.client, 0),
-            Ok(ClientRead::Response(b"answer 2".to_vec()))
+            Ok(DoqResponse::Message(b"answer 2".to_vec()))
         );
 
         // `Done` re-arms the event.
@@ -2784,8 +2784,8 @@ mod tests {
 
         assert_eq!(client.poll(&mut pipe.client), Ok((0, Event::Data)));
         assert_eq!(read_stream_items(&mut client, &mut pipe.client, 0), vec![
-            ClientRead::Response(b"answer 3".to_vec()),
-            ClientRead::Finished
+            DoqResponse::Message(b"answer 3".to_vec()),
+            DoqResponse::Finished
         ]);
     }
 
@@ -2809,10 +2809,10 @@ mod tests {
         assert_eq!(client.poll(&mut pipe.client), Ok((0, Event::Data)));
 
         let items = read_stream_items(&mut client, &mut pipe.client, 0);
-        let mut expected: Vec<ClientRead> = (0..5u8)
-            .map(|i| ClientRead::Response(vec![i; 50]))
+        let mut expected: Vec<DoqResponse> = (0..5u8)
+            .map(|i| DoqResponse::Message(vec![i; 50]))
             .collect();
-        expected.push(ClientRead::Finished);
+        expected.push(DoqResponse::Finished);
         assert_eq!(items, expected);
         assert!(pipe.client.local_error().is_none());
     }
@@ -2831,7 +2831,7 @@ mod tests {
         // that the transport collects the stream.
         assert_eq!(
             client.recv_response(&mut pipe.client, 0),
-            Ok(ClientRead::Response(b"answer".to_vec()))
+            Ok(DoqResponse::Message(b"answer".to_vec()))
         );
         assert!(client.streams[&0].fin_received);
         assert!(pipe.client.stream_closed(0));
@@ -2844,7 +2844,7 @@ mod tests {
         );
         assert_eq!(
             client.recv_response(&mut pipe.client, 0),
-            Ok(ClientRead::Finished)
+            Ok(DoqResponse::Finished)
         );
     }
 
@@ -2883,8 +2883,8 @@ mod tests {
         let mut finished = false;
         for _ in 0..50 {
             match client.recv_response(&mut pipe.client, 0) {
-                Ok(ClientRead::Response(data)) => received.push(data),
-                Ok(ClientRead::Finished) => {
+                Ok(DoqResponse::Message(data)) => received.push(data),
+                Ok(DoqResponse::Finished) => {
                     finished = true;
                     break;
                 },
@@ -2962,7 +2962,7 @@ mod tests {
         assert_eq!(client.poll(&mut pipe.client), Ok((0, Event::Data)));
         assert_eq!(
             client.recv_response(&mut pipe.client, 0),
-            Ok(ClientRead::Reset(7))
+            Ok(DoqResponse::Reset(7))
         );
         assert!(!client.streams.contains_key(&0));
     }
@@ -3000,7 +3000,7 @@ mod tests {
         assert_eq!(client.poll(&mut pipe.client), Ok((0, Event::Data)));
         assert_eq!(
             client.recv_response(&mut pipe.client, 0),
-            Ok(ClientRead::Response(b"answer".to_vec()))
+            Ok(DoqResponse::Message(b"answer".to_vec()))
         );
         assert_eq!(
             client.recv_response(&mut pipe.client, 0),
@@ -3071,11 +3071,11 @@ mod tests {
         pipe.advance().unwrap();
         assert_eq!(
             client.recv_response(&mut pipe.client, 0),
-            Ok(ClientRead::Response(b"response".to_vec()))
+            Ok(DoqResponse::Message(b"response".to_vec()))
         );
         assert_eq!(
             client.recv_response(&mut pipe.client, 0),
-            Ok(ClientRead::Finished)
+            Ok(DoqResponse::Finished)
         );
     }
 }

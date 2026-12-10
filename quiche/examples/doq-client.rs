@@ -293,7 +293,7 @@ fn main() {
             // `Reset`. `poll` reports the stream again only after `Done`.
             loop {
                 match doq_conn.recv_response(&mut conn, stream_id) {
-                    Ok(ClientRead::Response(data)) => {
+                    Ok(DoqResponse::Message(data)) => {
                         if response_received && !multi_response {
                             error!(
                                 "Received more than one DNS response on stream {}",
@@ -352,7 +352,7 @@ fn main() {
 
                         println!(";; Response time: {:?}", elapsed);
                     },
-                    Ok(ClientRead::Reset(code)) => {
+                    Ok(DoqResponse::Reset(code)) => {
                         error!(
                             "DNS query stream {} was reset: {}",
                             stream_id, code
@@ -365,7 +365,7 @@ fn main() {
                         .ok();
                         break 'doq;
                     },
-                    Ok(ClientRead::Finished) => {
+                    Ok(DoqResponse::Finished) => {
                         if multi_response && xfr_messages > 0 {
                             if xfr_failed {
                                 println!("; Transfer failed.");

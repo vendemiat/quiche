@@ -167,9 +167,9 @@ impl DoqDriverTestHelper {
     }
 
     /// Returns the next item the client-role peer reads, as a stream ID and
-    /// a `ClientRead`. The peer polls for readiness, then reads one stream
+    /// a `DoqResponse`. The peer polls for readiness, then reads one stream
     /// with `recv_response`. Returns `Err(Done)` when no stream has an item.
-    pub fn peer_next(&mut self) -> doq::Result<(u64, doq::ClientRead)> {
+    pub fn peer_next(&mut self) -> doq::Result<(u64, doq::DoqResponse)> {
         loop {
             let Some(&stream_id) = self.peer_ready.front() else {
                 match self.peer.poll(&mut self.pipe.client)? {
@@ -185,7 +185,7 @@ impl DoqDriverTestHelper {
                 Ok(item) => {
                     if matches!(
                         item,
-                        doq::ClientRead::Finished | doq::ClientRead::Reset(_)
+                        doq::DoqResponse::Finished | doq::DoqResponse::Reset(_)
                     ) {
                         self.peer_ready.pop_front();
                     }
