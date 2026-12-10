@@ -1285,9 +1285,9 @@ mod tests {
         helper.pipe.advance().unwrap();
         assert_eq!(
             helper.peer_next(),
-            Ok((id, doq::ClientRead::Response(b"response".to_vec())))
+            Ok((id, doq::DoqResponse::Message(b"response".to_vec())))
         );
-        assert_eq!(helper.peer_next(), Ok((id, doq::ClientRead::Finished)));
+        assert_eq!(helper.peer_next(), Ok((id, doq::DoqResponse::Finished)));
         assert!(responder.closed().now_or_never().is_some());
         assert!(helper.pipe.server.local_error().is_none());
     }
@@ -1381,11 +1381,11 @@ mod tests {
         helper.advance_and_run_loop().unwrap();
         assert_eq!(
             helper.peer_next(),
-            Ok((waiting_id, doq::ClientRead::Response(b"ok".to_vec())))
+            Ok((waiting_id, doq::DoqResponse::Message(b"ok".to_vec())))
         );
         assert_eq!(
             helper.peer_next(),
-            Ok((waiting_id, doq::ClientRead::Finished))
+            Ok((waiting_id, doq::DoqResponse::Finished))
         );
         assert!(helper.driver.conn_mut().unwrap().send_pending(parked_id));
         assert!(parked.closed().now_or_never().is_none());
