@@ -24,13 +24,18 @@
 // NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 // SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-//! Build a DNS over QUIC (DoQ) server with Tokio.
+//! Build a DNS over QUIC (DoQ) server or client with Tokio.
 //!
 //! Enable the `doq` feature to use this module. Application code accepts QUIC
 //! connections and uses [`DoqController`] to receive events and request
 //! connection closure. Query handlers send responses through [`DoqResponder`].
 //! The connection's IO worker moves packets and drives DoQ through
 //! [`DoqServerDriver`].
+//!
+//! A client uses [`DoqClientDriver`] in place of [`DoqServerDriver`].
+//! Application code keeps a [`DoqClientController`] for the connection,
+//! sends queries through [`DoqQuerySender`], and reads responses from each
+//! [`DoqQuery`]. See [Use the client](#use-the-client).
 //!
 //! # Configure the listener
 //!
@@ -236,6 +241,132 @@
 //! [`doq-tokio-server` example] for a controller loop and concurrent handlers
 //! with DNS validation, cancellation, and an application concurrency limit.
 //!
+//! # Use the client
+//!
+//! Begin with [`QuicSettings`](crate::settings::QuicSettings). Set
+//! [`DOQ_ALPN`], because the default ALPN is `h3`. Choose the flow-control
+//! limits for responses and an idle timeout. The values are application
+//! choices:
+//!
+//! ```
+//! use std::time::Duration;
+//!
+//! use tokio_quiche::doq::DOQ_ALPN;
+//! use tokio_quiche::settings::QuicSettings;
+//!
+//! let mut settings = QuicSettings::default();
+//! settings.alpn = vec![DOQ_ALPN.to_vec()];
+//! settings.enable_dgram = false;
+//! settings.max_idle_timeout = Some(Duration::from_secs(30));
+//! settings.initial_max_data = 1_048_576;
+//! settings.initial_max_stream_data_bidi_local = 65_537;
+//! settings.initial_max_streams_bidi = 0;
+//! settings.initial_max_streams_uni = 0;
+//! ```
+//!
+//! Call [`DoqClientDriver::new`] to create a driver and its paired
+//! [`DoqClientController`]. The capacity sets the size of each query's
+//! response queue. Then pass the driver to
+//! [`connect_with_config`](crate::quic::connect_with_config). The future
+//! resolves after the handshake. Connect `socket` to the server address
+//! first. The IO worker then owns the QUIC connection and the driver:
+//!
+//! ```no_run
+//! use tokio::net::UdpSocket;
+//! use tokio_quiche::doq::DoqClientController;
+//! use tokio_quiche::doq::DoqClientDriver;
+//! use tokio_quiche::quic::connect_with_config;
+//! use tokio_quiche::settings::Hooks;
+//! use tokio_quiche::settings::QuicSettings;
+//! use tokio_quiche::socket::Socket;
+//! use tokio_quiche::ConnectionParams;
+//! use tokio_quiche::QuicConnection;
+//! use tokio_quiche::QuicResult;
+//!
+//! async fn connect(
+//!     socket: UdpSocket, host: &str, settings: QuicSettings,
+//!     response_capacity: usize,
+//! ) -> QuicResult<(QuicConnection, DoqClientController)> {
+//!     let (driver, controller) = DoqClientDriver::new(response_capacity)?;
+//!     let params =
+//!         ConnectionParams::new_client(settings, None, Hooks::default());
+//!     let socket = Socket::try_from(socket)?;
+//!     let connection =
+//!         connect_with_config(socket, Some(host), &params, driver).await?;
+//!     Ok((connection, controller))
+//! }
+//! ```
+//!
+//! The controller gives out query senders, sends close commands, and keeps
+//! the connection open. Dropping the controller closes the connection with
+//! `DOQ_NO_ERROR`.
+//!
+//! ```text
+//! UDP socket <--> [Connection IO worker: QUIC + DoqClientDriver]
+//!                       ^                 ^                   |
+//!                       | close commands  | queries, cancels  | responses
+//!                       | (unbounded)     | (unbounded)       | (bounded per
+//!                       |                 |                   |  query)
+//!                       |                 |                   v
+//!            Connection task          Query tasks
+//!            DoqClientController ---> DoqQuerySender + DoqQuery
+//!                               query_sender()
+//!
+//! DoqClientController -- close commands (unbounded) --> DoqClientDriver
+//! DoqQuerySender -- queries (unbounded) --> DoqClientDriver
+//! DoqQuery -- cancel (unbounded) --> DoqClientDriver
+//! DoqClientDriver -- responses (bounded per query) --> DoqQuery
+//! DoqClientDriver -- stream ID (one-shot per query) --> DoqQuery
+//! ```
+//!
+//! Each query takes one unit of stream credit. When no credit is left,
+//! [`DoqQuerySender::try_send_query`] returns
+//! [`TrySendQueryError::WouldBlock`], and [`DoqQuerySender::ready`] waits
+//! for credit. Responses for one query use a separate bounded queue. A full
+//! queue pauses reads on that stream only. The application owns query
+//! deadlines: combine a timeout with [`DoqQuery::cancel`] or a drop.
+//!
+//! This function sends one query, waits for credit when needed, and collects
+//! the responses. A zone transfer gives several responses on one stream
+//! ([RFC 9250, Section 5.7]):
+//!
+//! ```
+//! use bytes::Bytes;
+//! use tokio_quiche::doq::DoqQuerySender;
+//! use tokio_quiche::doq::DoqResponse;
+//! use tokio_quiche::doq::TrySendQueryError;
+//!
+//! type BoxError = Box<dyn std::error::Error + Send + Sync>;
+//!
+//! async fn query(
+//!     sender: &DoqQuerySender, mut data: Bytes,
+//! ) -> Result<Vec<Vec<u8>>, BoxError> {
+//!     let mut query = loop {
+//!         match sender.try_send_query(data) {
+//!             Ok(query) => break query,
+//!             Err(TrySendQueryError::WouldBlock(back)) => {
+//!                 data = back;
+//!                 sender.ready().await?;
+//!             },
+//!             Err(err) => return Err(err.into()),
+//!         }
+//!     };
+//!
+//!     let mut responses = Vec::new();
+//!     while let Some(item) = query.next_response().await {
+//!         match item? {
+//!             DoqResponse::Message(message) => responses.push(message),
+//!             DoqResponse::Finished => return Ok(responses),
+//!             DoqResponse::Reset(code) =>
+//!                 return Err(format!("server reset the query: {code}").into()),
+//!             _ => {},
+//!         }
+//!     }
+//!
+//!     Err("the connection ended".into())
+//! }
+//! ```
+//!
 //! [RFC 9250, Section 4]: https://datatracker.ietf.org/doc/html/rfc9250#section-4
 //! [RFC 9250, Section 4.3.3]: https://datatracker.ietf.org/doc/html/rfc9250#section-4.3.3
 //! [RFC 9250, Section 4.2]: https://datatracker.ietf.org/doc/html/rfc9250#section-4.2
@@ -247,12 +378,18 @@ use std::fmt;
 use bytes::Bytes;
 use tokio::sync::mpsc;
 
+mod client;
 mod driver;
 #[cfg(test)]
 pub mod test_utils;
 #[cfg(test)]
 mod tests;
 
+pub use client::DoqClientController;
+pub use client::DoqClientDriver;
+pub use client::DoqQuery;
+pub use client::DoqQuerySender;
+pub use client::TrySendQueryError;
 pub use driver::DoqConnectionError;
 pub use driver::DoqController;
 pub use driver::DoqServerDriver;
@@ -269,6 +406,8 @@ pub use quiche::doq::write_dns_message;
 pub use quiche::doq::DnsWireError;
 #[doc(no_inline)]
 pub use quiche::doq::DoqError;
+#[doc(no_inline)]
+pub use quiche::doq::DoqResponse;
 #[doc(no_inline)]
 pub use quiche::doq::DOQ_ALPN;
 #[doc(no_inline)]
@@ -293,13 +432,16 @@ pub(crate) enum ResponderMessage {
     },
 }
 
-/// Error returned by [`DoqResponder`] operations when the transaction is no
-/// longer live.
+/// Error returned when a DoQ transaction or connection is no longer live.
 ///
-/// The driver closed the responder channel after response completion,
-/// local reset, observed cancellation, or connection closure. The consumer
-/// should stop working on the query. This is also the condition
-/// [`DoqResponder::closed`] reports; it does not carry a peer error code.
+/// Server side: [`DoqResponder`] operations return it. The driver closed the
+/// responder channel after response completion, local reset, observed
+/// cancellation, or connection closure. The consumer should stop working on
+/// the query. This is also the condition [`DoqResponder::closed`] reports; it
+/// does not carry a peer error code.
+///
+/// Client side: [`DoqQuery::opened`] returns it when the query ends before its
+/// stream opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamClosed;
 
@@ -310,6 +452,24 @@ impl fmt::Display for StreamClosed {
 }
 
 impl std::error::Error for StreamClosed {}
+
+/// A query failed locally and the connection is still open.
+///
+/// [`DoqQuery::next_response`] yields this as the last item of a query when
+/// the driver cannot continue that query. Examples are an unexpected local
+/// stream error or a failure to open the stream. Other queries on the same
+/// connection continue. The error carries no detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StreamFailed;
+
+impl fmt::Display for StreamFailed {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "DoQ query stream failed")
+    }
+}
+
+impl std::error::Error for StreamFailed {}
 
 /// The consumer's handle for answering a single [`DoqEvent::Query`].
 ///

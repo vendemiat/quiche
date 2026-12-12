@@ -31,6 +31,7 @@ use std::future::poll_fn;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::task::ready;
 use std::task::Context;
 use std::task::Poll;
 
@@ -678,8 +679,11 @@ impl ApplicationOverQuic for DoqServerDriver {
             let Some(permit) = self.try_reserve_event() else {
                 return Ok(());
             };
-            let Some(Some(ready)) = self.waiting.next().now_or_never() else {
+            let Some(Some(next)) = self.waiting.next().now_or_never() else {
                 break;
+            };
+            let Some(ready) = next else {
+                continue;
             };
             self.responder_ready(qconn, ready, permit)?;
         }
@@ -786,10 +790,14 @@ impl ApplicationOverQuic for DoqServerDriver {
             }
             // Take a response only after parked writes have been checked.
             // A pending responder poll registers a wake for data or closure.
-            if let Poll::Ready(Some(ready)) =
-                futures_util::StreamExt::poll_next_unpin(waiting, cx)
-            {
-                return Poll::Ready((permit, ReadyWork::Response(ready)));
+            loop {
+                match futures_util::StreamExt::poll_next_unpin(waiting, cx) {
+                    Poll::Ready(Some(Some(ready))) => {
+                        return Poll::Ready((permit, ReadyWork::Response(ready)));
+                    },
+                    Poll::Ready(Some(None)) => continue,
+                    _ => break,
+                }
             }
             // Check reads last, including early data before establishment.
             // Capacity recovery must resume buffered queries without a packet.
@@ -865,8 +873,9 @@ impl ApplicationOverQuic for DoqServerDriver {
     }
 }
 
-/// A [`Future`] that resolves with the next [`ResponderMessage`] pulled from
-/// a query's [`DoqResponder`] channel (or `None` once it closes).
+/// A [`Future`] that resolves with the next [`ResponderMessage`] from a
+/// query's [`DoqResponder`] channel. The message is `None` when the channel
+/// closes.
 struct WaitForResponder {
     stream_id: u64,
     rx: Option<mpsc::Receiver<ResponderMessage>>,
@@ -894,26 +903,25 @@ struct ResponderReady {
 }
 
 impl Future for WaitForResponder {
-    type Output = ResponderReady;
+    type Output = Option<ResponderReady>;
 
     fn poll(
         mut self: Pin<&mut Self>, cx: &mut Context<'_>,
     ) -> Poll<Self::Output> {
-        // Expect is OK: `rx` is only `None` after the first `Poll::Ready`,
-        // which is fine to panic for a non-fused future (same contract as
-        // `WaitForDownstreamData` in `http3/driver/streams.rs`).
-        self.rx
-            .as_mut()
-            .expect("WaitForResponder polled after completion")
-            .poll_recv(cx)
-            .map(|message| ResponderReady {
-                stream_id: self.stream_id,
-                rx: self
-                    .rx
-                    .take()
-                    .expect("WaitForResponder polled after completion"),
-                message,
-            })
+        // `rx` is `None` only after the future completed. `FuturesUnordered`
+        // does not poll a completed future, so `None` is not expected. The
+        // future then returns `Ready(None)`.
+        let Some(rx) = self.rx.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let message = ready!(rx.poll_recv(cx));
+        let stream_id = self.stream_id;
+
+        Poll::Ready(self.rx.take().map(|rx| ResponderReady {
+            stream_id,
+            rx,
+            message,
+        }))
     }
 }
 

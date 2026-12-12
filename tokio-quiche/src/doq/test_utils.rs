@@ -37,10 +37,15 @@ use quiche::doq;
 use tokio::sync::mpsc::error::TryRecvError;
 
 use crate::buf_factory::BufFactory;
+use crate::doq::DoqClientController;
+use crate::doq::DoqClientDriver;
 use crate::doq::DoqController;
 use crate::doq::DoqEvent;
+use crate::doq::DoqQuery;
+use crate::doq::DoqQuerySender;
 use crate::doq::DoqResponder;
 use crate::doq::DoqServerDriver;
+use crate::doq::StreamFailed;
 use crate::quic::HandshakeInfo;
 use crate::ApplicationOverQuic as _;
 use crate::QuicResult;
@@ -228,4 +233,186 @@ impl DoqDriverTestHelper {
             other => panic!("expected DoqEvent::Query, got {other:?}"),
         }
     }
+}
+
+/// Wraps a `Pipe` with a `DoqClientDriver` on the client side and a
+/// server-role `doq::Connection` as the peer.
+///
+/// Two modes change how the helper runs the driver:
+///
+/// 1. `without_handshake` skips the QUIC handshake and `on_conn_established`.
+///    The driver then behaves as it does before the connection is established.
+/// 2. Setting `gated` makes `work_loop_iter` call `process_reads` only after
+///    the pipe delivered packets, and `process_writes` only on an established
+///    connection. The IO worker gates the driver the same way
+///    (`quic/io/connection_stage.rs`).
+pub struct DoqClientDriverTestHelper {
+    pub pipe: Pipe,
+    pub driver: DoqClientDriver,
+    /// `None` after a test drops the controller.
+    pub controller: Option<DoqClientController>,
+    pub sender: DoqQuerySender,
+    /// The server-role peer. It reads from and writes to `pipe.server`.
+    pub peer: doq::Connection,
+    pub gated: bool,
+    /// Whether the pipe delivered packets since the last `process_reads`.
+    received_packets: bool,
+}
+
+impl DoqClientDriverTestHelper {
+    /// Creates an established connection and runs one worker loop, so the
+    /// driver adds its first stream credit.
+    pub fn new(response_capacity: usize) -> QuicResult<Self> {
+        Self::with_config(response_capacity, &mut default_quiche_config())
+    }
+
+    /// Like `new`, with a caller-supplied transport configuration.
+    pub fn with_config(
+        response_capacity: usize, config: &mut quiche::Config,
+    ) -> QuicResult<Self> {
+        let mut pipe = Pipe::with_config_and_buf(config)?;
+        pipe.handshake().context("handshake")?;
+
+        let mut helper = Self::from_pipe(pipe, response_capacity)?;
+        helper.driver.on_conn_established(
+            &mut helper.pipe.client,
+            &HandshakeInfo::new(Instant::now(), None),
+        )?;
+        helper.work_loop_iter()?;
+
+        Ok(helper)
+    }
+
+    /// Creates a helper with no handshake and no `on_conn_established` call.
+    pub fn without_handshake(response_capacity: usize) -> QuicResult<Self> {
+        Self::from_pipe(
+            Pipe::with_config_and_buf(&mut default_quiche_config())?,
+            response_capacity,
+        )
+    }
+
+    fn from_pipe(pipe: Pipe, response_capacity: usize) -> QuicResult<Self> {
+        let (driver, controller) = DoqClientDriver::new(response_capacity)?;
+        let sender = controller.query_sender();
+        let peer = doq::Connection::with_transport(&pipe.server)
+            .context("create doq peer connection")?;
+
+        Ok(Self {
+            pipe,
+            driver,
+            controller: Some(controller),
+            sender,
+            peer,
+            gated: false,
+            received_packets: false,
+        })
+    }
+
+    /// Returns the controller. Panics after a test dropped it.
+    pub fn controller(&self) -> &DoqClientController {
+        self.controller.as_ref().expect("controller was dropped")
+    }
+
+    /// Runs one iteration of the worker-loop steps, without advancing the
+    /// pipe: `process_reads`, `process_writes`, then a single non-blocking
+    /// poll of `wait_for_data`. In gated mode the first two steps follow the
+    /// worker's conditions.
+    pub fn work_loop_iter(&mut self) -> anyhow::Result<()> {
+        let received = std::mem::take(&mut self.received_packets);
+        let should_act = self.driver.should_act();
+
+        if should_act && (!self.gated || received) {
+            self.driver
+                .process_reads(&mut self.pipe.client)
+                .map_err(anyhow::Error::from_boxed)
+                .context("process_reads")?;
+        }
+
+        if should_act && (!self.gated || self.pipe.client.is_established()) {
+            self.driver
+                .process_writes(&mut self.pipe.client)
+                .map_err(anyhow::Error::from_boxed)
+                .context("process_writes")?;
+        }
+
+        if should_act {
+            tokio::task::unconstrained(
+                self.driver.wait_for_data(&mut self.pipe.client),
+            )
+            .now_or_never()
+            .unwrap_or(Ok(()))
+            .map_err(anyhow::Error::from_boxed)
+            .context("wait_for_data")?;
+        }
+
+        Ok(())
+    }
+
+    /// Delivers packets in both directions until none are left.
+    pub fn advance(&mut self) -> anyhow::Result<()> {
+        self.pipe.advance()?;
+        self.received_packets = true;
+        Ok(())
+    }
+
+    /// Advances the pipe and runs the worker loop enough times for pending
+    /// work on both ends to settle into a fixed point.
+    pub fn advance_and_run_loop(&mut self) -> anyhow::Result<()> {
+        for _ in 0..4 {
+            self.advance()?;
+            self.work_loop_iter()?;
+        }
+        self.advance()?;
+        Ok(())
+    }
+
+    /// Polls the server-role peer for its next event.
+    pub fn peer_poll(&mut self) -> doq::Result<(u64, doq::Event)> {
+        self.peer.poll(&mut self.pipe.server)
+    }
+
+    /// Returns the next complete query that the peer received, as a stream
+    /// ID and the DNS message. Returns `None` when no query is ready.
+    pub fn peer_next_query(&mut self) -> Option<(u64, Vec<u8>)> {
+        match self.peer_poll() {
+            Ok((id, doq::Event::Query { data, .. })) => Some((id, data)),
+            Ok((_, event)) => panic!("unexpected peer event: {event:?}"),
+            Err(doq::Error::Done) => None,
+            Err(err) => panic!("unexpected peer error: {err:?}"),
+        }
+    }
+
+    /// Sends one framed response from the peer on `stream_id`.
+    pub fn peer_send_response(
+        &mut self, stream_id: u64, data: &[u8], fin: bool,
+    ) -> doq::Result<()> {
+        self.peer
+            .send_response(&mut self.pipe.server, stream_id, data, fin)
+    }
+}
+
+/// Returns the next item of `query`. Panics if no item is ready now. This
+/// keeps a failing test from waiting forever.
+pub fn next(
+    query: &mut DoqQuery,
+) -> Option<Result<doq::DoqResponse, StreamFailed>> {
+    query
+        .next_response()
+        .now_or_never()
+        .expect("no item is ready")
+}
+
+/// Submits `data` as a query. Panics if the driver rejects it.
+pub fn submit(helper: &DoqClientDriverTestHelper, data: &[u8]) -> DoqQuery {
+    helper
+        .sender
+        .try_send_query(Bytes::copy_from_slice(data))
+        .unwrap()
+}
+
+/// Returns a transport configuration with `streams` client streams allowed.
+pub fn config_with_streams(streams: u64) -> quiche::Config {
+    let mut config = default_quiche_config();
+    config.set_initial_max_streams_bidi(streams);
+    config
 }

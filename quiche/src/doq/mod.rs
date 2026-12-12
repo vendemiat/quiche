@@ -265,6 +265,14 @@ pub const DOQ_ALPN: &[u8] = b"doq";
 /// [RFC 9250, Section 4.1.1]: https://datatracker.ietf.org/doc/html/rfc9250#section-4.1.1
 pub const DOQ_PORT: u16 = 853;
 
+/// Maximum bytes in one DNS message, without the DoQ length prefix.
+///
+/// [RFC 9250, Section 4.6]: "DoQ implementations always assume that the maximum
+/// message size is 65535 bytes."
+///
+/// [RFC 9250, Section 4.6]: https://datatracker.ietf.org/doc/html/rfc9250#section-4.6
+pub const MAX_DNS_MESSAGE_LEN: usize = 65_535;
+
 /// Maximum bytes in one encoded DoQ DNS message.
 ///
 /// [RFC 9250, Section 4.2]: "All DNS messages (queries and responses) sent over
@@ -422,7 +430,7 @@ pub fn read_dns_message(
 pub fn write_dns_message<W: Write>(
     writer: &mut W, data: &[u8],
 ) -> std::result::Result<(), DnsWireError> {
-    if data.len() > 65535 {
+    if data.len() > MAX_DNS_MESSAGE_LEN {
         return Err(DnsWireError::DnsMessageTooLarge);
     }
 
