@@ -47,12 +47,21 @@ use bytes::Bytes;
 use futures::FutureExt as _;
 use quiche::doq;
 use quiche::doq::DoqError;
+use quiche::doq::DoqResponse;
 use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::Semaphore;
 
+use super::test_utils::config_with_streams;
 use super::test_utils::default_quiche_config;
+use super::test_utils::next;
+use super::test_utils::submit;
+use super::test_utils::DoqClientDriverTestHelper;
 use super::test_utils::DoqDriverTestHelper;
 use super::test_utils::Pipe;
+use super::DoqClientDriver;
+use super::DoqQuery;
 use super::StreamClosed;
+use super::TrySendQueryError;
 use crate::ApplicationOverQuic as _;
 
 #[tokio::test]
@@ -765,4 +774,272 @@ async fn dropped_responder_without_final_call_resets_stream() {
             doq::DoqResponse::Reset(DoqError::InternalError.to_wire())
         ))
     );
+}
+
+// Tests for the async client driver. Each test drives the client driver on
+// `pipe.client` and a server-role `quiche::doq::Connection` on `pipe.server`.
+// The default helper connection allows 100 client streams. Tests that need
+// stream-limit pressure lower the limit to 1.
+#[tokio::test]
+async fn constructor_limits() {
+    // The smallest and the largest capacity are valid.
+    let largest = Semaphore::MAX_PERMITS;
+    assert!(DoqClientDriver::new(1).is_ok());
+    assert!(DoqClientDriver::new(largest).is_ok());
+
+    // Zero and any value above the semaphore maximum return an
+    // `InvalidInput` error that names the value.
+    for capacity in [0, largest + 1, usize::MAX] {
+        let err = DoqClientDriver::new(capacity).err().unwrap();
+        let err = err.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            err.to_string(),
+            format!("invalid DoQ response capacity: {capacity}")
+        );
+    }
+}
+
+#[tokio::test]
+async fn would_block_before_establishment_and_at_zero_credit() {
+    // Before establishment the driver has granted no credit.
+    let helper = DoqClientDriverTestHelper::without_handshake(4).unwrap();
+    let data = Bytes::from_static(b"q");
+    assert_eq!(
+        helper.sender.try_send_query(data.clone()).unwrap_err(),
+        TrySendQueryError::WouldBlock(data.clone())
+    );
+
+    // With one allowed stream, the first query takes the only credit. The
+    // second query has no credit, and the call returns its bytes.
+    let mut config = config_with_streams(1);
+    let helper = DoqClientDriverTestHelper::with_config(4, &mut config).unwrap();
+    let _first = submit(&helper, b"first");
+    let err = helper.sender.try_send_query(data.clone()).unwrap_err();
+    assert_eq!(err, TrySendQueryError::WouldBlock(data.clone()));
+    assert_eq!(err.into_data(), data);
+}
+
+#[tokio::test]
+async fn ready_waits_for_max_streams() {
+    // The server allows one stream. One query uses it.
+    let mut config = config_with_streams(1);
+    let mut helper =
+        DoqClientDriverTestHelper::with_config(4, &mut config).unwrap();
+    let mut query = submit(&helper, b"q");
+    helper.advance_and_run_loop().unwrap();
+    assert_eq!(query.stream_id(), Some(0));
+
+    // No credit is left, so `ready` waits.
+    let sender = helper.sender.clone();
+    let mut ready = Box::pin(sender.ready());
+    assert!(ready.as_mut().now_or_never().is_none());
+
+    // The server answers and finishes its side. The client reads the
+    // response. The server then collects the stream and raises the limit
+    // with MAX_STREAMS. The driver adds one credit for it.
+    let (id, _) = helper.peer_next_query().unwrap();
+    helper.peer_send_response(id, b"r", true).unwrap();
+    helper.advance_and_run_loop().unwrap();
+    assert_eq!(
+        next(&mut query),
+        Some(Ok(DoqResponse::Message(b"r".to_vec())))
+    );
+    assert_eq!(next(&mut query), Some(Ok(DoqResponse::Finished)));
+    helper.advance_and_run_loop().unwrap();
+    assert!(matches!(ready.as_mut().now_or_never(), Some(Ok(()))));
+}
+
+#[tokio::test]
+async fn round_trip() {
+    let mut helper = DoqClientDriverTestHelper::new(4).unwrap();
+    let mut query = submit(&helper, b"hello");
+    helper.advance_and_run_loop().unwrap();
+
+    // The server receives the query bytes without the length prefix.
+    let (id, data) = helper.peer_next_query().unwrap();
+    assert_eq!(data, b"hello");
+    assert_eq!(query.stream_id(), Some(id));
+
+    // One response with FIN gives one item, then the terminal item.
+    helper.peer_send_response(id, b"world", true).unwrap();
+    helper.advance_and_run_loop().unwrap();
+    assert_eq!(
+        next(&mut query),
+        Some(Ok(DoqResponse::Message(b"world".to_vec())))
+    );
+    assert_eq!(next(&mut query), Some(Ok(DoqResponse::Finished)));
+    assert_eq!(next(&mut query), None);
+}
+
+#[tokio::test]
+async fn round_trip_with_worker_gating() {
+    // In gated mode the loop calls `process_reads` only after packets
+    // arrive. A submission has no packet, so `wait_for_data` must open the
+    // stream.
+    let mut helper = DoqClientDriverTestHelper::new(4).unwrap();
+    helper.gated = true;
+    let mut query = submit(&helper, b"gated");
+    helper.work_loop_iter().unwrap();
+    assert!(query.stream_id().is_some());
+    helper.advance().unwrap();
+
+    let (id, data) = helper.peer_next_query().unwrap();
+    assert_eq!(data, b"gated");
+    helper.peer_send_response(id, b"ok", true).unwrap();
+    helper.advance_and_run_loop().unwrap();
+    assert_eq!(
+        next(&mut query),
+        Some(Ok(DoqResponse::Message(b"ok".to_vec())))
+    );
+    assert_eq!(next(&mut query), Some(Ok(DoqResponse::Finished)));
+}
+
+#[tokio::test]
+async fn multiple_responses_then_finished() {
+    // A zone-transfer style stream: three messages, FIN on the last one.
+    let mut helper = DoqClientDriverTestHelper::new(8).unwrap();
+    let mut query = submit(&helper, b"axfr");
+    helper.advance_and_run_loop().unwrap();
+    let (id, _) = helper.peer_next_query().unwrap();
+
+    helper.peer_send_response(id, b"one", false).unwrap();
+    helper.peer_send_response(id, b"two", false).unwrap();
+    helper.peer_send_response(id, b"three", true).unwrap();
+    helper.advance_and_run_loop().unwrap();
+
+    // Each message is one item, in order. One `Finished` ends the query.
+    for expected in [&b"one"[..], b"two", b"three"] {
+        assert_eq!(
+            next(&mut query),
+            Some(Ok(DoqResponse::Message(expected.to_vec())))
+        );
+    }
+    assert_eq!(next(&mut query), Some(Ok(DoqResponse::Finished)));
+    assert_eq!(next(&mut query), None);
+}
+
+#[tokio::test]
+async fn client_concurrent_out_of_order_responses() {
+    let mut helper = DoqClientDriverTestHelper::new(4).unwrap();
+    let mut queries: Vec<DoqQuery> = (0..3)
+        .map(|i| submit(&helper, format!("q{i}").as_bytes()))
+        .collect();
+    helper.advance_and_run_loop().unwrap();
+
+    let mut received = Vec::new();
+    while let Some(query) = helper.peer_next_query() {
+        received.push(query);
+    }
+    assert_eq!(received.len(), 3);
+
+    // The server answers in the reverse order. Each answer carries the
+    // query text, so a mix-up between streams is visible.
+    for (id, data) in received.iter().rev() {
+        let mut answer = b"answer to ".to_vec();
+        answer.extend_from_slice(data);
+        helper.peer_send_response(*id, &answer, true).unwrap();
+    }
+    helper.advance_and_run_loop().unwrap();
+
+    for (i, query) in queries.iter_mut().enumerate() {
+        let expected = format!("answer to q{i}").into_bytes();
+        assert_eq!(next(query), Some(Ok(DoqResponse::Message(expected))));
+        assert_eq!(next(query), Some(Ok(DoqResponse::Finished)));
+    }
+}
+
+#[tokio::test]
+async fn peer_reset_stream_ends_one_query() {
+    let mut helper = DoqClientDriverTestHelper::new(4).unwrap();
+    let mut reset = submit(&helper, b"reset");
+    let mut other = submit(&helper, b"other");
+    helper.advance_and_run_loop().unwrap();
+    let (id_reset, _) = helper.peer_next_query().unwrap();
+    let (id_other, _) = helper.peer_next_query().unwrap();
+
+    // The server resets the first stream with a raw code. The second query
+    // continues.
+    helper
+        .peer
+        .reset_stream(&mut helper.pipe.server, id_reset, 0x77)
+        .unwrap();
+    helper.peer_send_response(id_other, b"fine", true).unwrap();
+    helper.advance_and_run_loop().unwrap();
+
+    assert_eq!(next(&mut reset), Some(Ok(DoqResponse::Reset(0x77))));
+    assert_eq!(next(&mut reset), None);
+    assert_eq!(
+        next(&mut other),
+        Some(Ok(DoqResponse::Message(b"fine".to_vec())))
+    );
+    assert_eq!(next(&mut other), Some(Ok(DoqResponse::Finished)));
+    assert!(helper.pipe.client.local_error().is_none());
+}
+
+#[tokio::test]
+async fn close_connection_closes_and_ends_queries() {
+    let mut helper = DoqClientDriverTestHelper::new(4).unwrap();
+    let mut query = submit(&helper, b"q");
+    helper.advance_and_run_loop().unwrap();
+
+    // The command closes the connection with the given code and reason.
+    helper
+        .controller()
+        .close_connection(DoqError::ExcessiveLoad, b"bye".to_vec());
+    helper.advance_and_run_loop().unwrap();
+
+    let err = helper.pipe.client.local_error().unwrap();
+    assert!(err.is_app);
+    assert_eq!(err.error_code, DoqError::ExcessiveLoad.to_wire());
+    assert_eq!(err.reason, b"bye");
+
+    // The open query ends without a terminal item. New queries and waits
+    // fail.
+    assert_eq!(next(&mut query), None);
+    assert!(matches!(
+        helper.sender.try_send_query(Bytes::from_static(b"late")),
+        Err(TrySendQueryError::Closed(_))
+    ));
+    assert!(helper.sender.ready().await.is_err());
+}
+
+#[tokio::test]
+async fn driver_drop_before_establishment() {
+    // No handshake runs, and `on_conn_established` never runs. This is the
+    // state after a failed handshake.
+    let (driver, controller) = DoqClientDriver::new(4).unwrap();
+    let sender = controller.query_sender();
+    let mut ready = Box::pin(sender.ready());
+    assert!(ready.as_mut().now_or_never().is_none());
+    assert!(controller.closed().now_or_never().is_none());
+
+    // Dropping the driver closes the semaphore and the command channel.
+    drop(driver);
+    assert!(matches!(ready.as_mut().now_or_never(), Some(Err(_))));
+    assert!(controller.closed().now_or_never().is_some());
+    let data = Bytes::from_static(b"q");
+    assert_eq!(
+        sender.try_send_query(data.clone()).unwrap_err(),
+        TrySendQueryError::Closed(data)
+    );
+}
+
+#[tokio::test]
+async fn stream_id_before_and_after_open() {
+    let mut helper = DoqClientDriverTestHelper::new(4).unwrap();
+    let mut query = submit(&helper, b"q");
+
+    // The stream ID is not known before the driver opens the stream.
+    assert_eq!(query.stream_id(), None);
+    helper.advance_and_run_loop().unwrap();
+    assert_eq!(query.stream_id(), Some(0));
+    assert_eq!(query.opened().await, Ok(0));
+
+    // A second query waits on `opened` and sees the next client stream ID.
+    let mut second = submit(&helper, b"second");
+    assert_eq!(second.stream_id(), None);
+    helper.advance_and_run_loop().unwrap();
+    assert_eq!(second.opened().await, Ok(4));
+    assert_eq!(second.stream_id(), Some(4));
 }
