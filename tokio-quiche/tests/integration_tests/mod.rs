@@ -50,6 +50,8 @@ use tokio_quiche::QuicResult;
 
 pub mod async_callbacks;
 pub mod connection_close;
+#[cfg(feature = "doq")]
+pub mod doq;
 pub mod headers;
 pub mod migration;
 pub mod path_events;
