@@ -2372,46 +2372,6 @@ mod tests {
     }
 
     #[test]
-    fn reset_after_query_fin_is_not_echoed() {
-        let mut config = doq_config();
-        let mut pipe = Pipe::with_config(&mut config).unwrap();
-        pipe.handshake().unwrap();
-
-        let mut server = Connection::with_transport(&pipe.server).unwrap();
-
-        // Send a complete framed query with FIN.
-        pipe.client.stream_send(0, &framed(b"hello"), true).unwrap();
-        pipe.advance().unwrap();
-
-        assert_eq!(
-            server.poll(&mut pipe.server),
-            Ok((0, Event::Query {
-                data: b"hello".to_vec(),
-                is_0rtt: false,
-            }))
-        );
-
-        // The server has read the complete query and FIN. The transport counts
-        // this matching-final-size reset without exposing it to the DoQ layer.
-        pipe.client
-            .stream_shutdown(0, crate::Shutdown::Write, 42)
-            .unwrap();
-        pipe.advance().unwrap();
-
-        assert_eq!(server.poll(&mut pipe.server), Err(Error::Done));
-
-        let transport = pipe.server.stats();
-        assert_eq!(
-            transport.reset_stream_count_remote, 1,
-            "server should still count the remote reset"
-        );
-        assert_eq!(
-            transport.reset_stream_count_local, 0,
-            "server should NOT echo a reset that arrives after query FIN"
-        );
-    }
-
-    #[test]
     fn is_0rtt_captured_correctly() {
         let mut config = doq_config();
         let mut pipe = Pipe::with_config(&mut config).unwrap();

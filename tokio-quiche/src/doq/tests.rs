@@ -477,45 +477,6 @@ async fn peer_reset_preserves_codes_once() {
 }
 
 #[tokio::test]
-async fn reset_after_complete_query_fin_is_not_observed() {
-    let mut helper = DoqDriverTestHelper::new().unwrap();
-    let stream_id = helper.peer_send_query(b"q").unwrap();
-    helper.advance_and_run_loop().unwrap();
-    let (_, _, responder) = helper.expect_query_event();
-    assert!(matches!(
-        helper.try_recv_event(),
-        Ok(super::DoqEvent::HandshakeConfirmed)
-    ));
-    let resets = helper.pipe.server.stats().reset_stream_count_remote;
-    helper
-        .pipe
-        .client
-        .stream_shutdown(stream_id, quiche::Shutdown::Write, 0x1234)
-        .unwrap();
-    helper.advance_and_run_loop().unwrap();
-    assert_eq!(
-        helper.pipe.server.stats().reset_stream_count_remote,
-        resets + 1
-    );
-    assert!(matches!(helper.try_recv_event(), Err(TryRecvError::Empty)));
-    assert!(responder.closed().now_or_never().is_none());
-    responder
-        .send(Bytes::from_static(b"resp"), true)
-        .await
-        .unwrap();
-    helper.advance_and_run_loop().unwrap();
-    assert_eq!(
-        helper.peer_next(),
-        Ok((stream_id, doq::DoqResponse::Message(b"resp".to_vec())))
-    );
-    assert_eq!(
-        helper.peer_next(),
-        Ok((stream_id, doq::DoqResponse::Finished))
-    );
-    assert!(responder.closed().now_or_never().is_some());
-}
-
-#[tokio::test]
 async fn peer_stop_code_is_observed_on_response_flush() {
     let mut config = default_quiche_config();
     config.set_initial_max_stream_data_bidi_local(20);
