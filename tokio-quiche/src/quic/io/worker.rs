@@ -1578,13 +1578,16 @@ mod doq_close_tests {
             )));
             let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
             let (conn_map_cmd_tx, _conn_map_cmd_rx) = mpsc::unbounded_channel();
-            let (_incoming_tx, incoming_pkt_receiver) = mpsc::channel(1);
+            let (_incoming_tx, incoming_pkt_receiver) =
+                IncomingPacketReceiver::new(
+                    &pipe.server.source_id(),
+                    conn_map_cmd_tx,
+                );
             let mut worker = IoWorker::new(
                 IoWorkerParams {
                     socket: MaybeConnectedSocket::new(ReadySend),
                     shutdown_tx,
                     cfg: WriterConfig {
-                        pending_cid: None,
                         peer_addr: path.peer_addr,
                         local_addr: path.local_addr,
                         with_gso: false,
@@ -1597,12 +1600,14 @@ mod doq_close_tests {
                     )),
                     write_state: WriteState::default(),
                     dscp_handle: None,
-                    conn_map_cmd_tx,
                     cid_generator: None,
                     #[cfg(feature = "perf-quic-listener-metrics")]
                     init_rx_time: None,
                     metrics: DefaultMetrics,
                     handshake_info: HandshakeInfo::new(Instant::now(), None),
+                    active_conn_guard: GaugeGuard::new(
+                        DefaultMetrics.connections_in_memory(),
+                    ),
                 },
                 RunningApplication,
             );
@@ -1732,7 +1737,10 @@ mod doq_close_tests {
             Arc::new(Mutex::new(QuicConnectionStats::from_conn(&pipe.server)));
         let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
         let (conn_map_cmd_tx, _conn_map_cmd_rx) = mpsc::unbounded_channel();
-        let (_incoming_tx, incoming_pkt_receiver) = mpsc::channel(1);
+        let (_incoming_tx, incoming_pkt_receiver) = IncomingPacketReceiver::new(
+            &pipe.server.source_id(),
+            conn_map_cmd_tx,
+        );
         // Use a socket that counts send attempts and always returns Pending.
         // This keeps the final close-packet flush from completing.
         let send_polls = Arc::new(AtomicUsize::new(0));
@@ -1743,7 +1751,6 @@ mod doq_close_tests {
                 )),
                 shutdown_tx,
                 cfg: WriterConfig {
-                    pending_cid: None,
                     peer_addr: path.peer_addr,
                     local_addr: path.local_addr,
                     with_gso: false,
@@ -1756,12 +1763,14 @@ mod doq_close_tests {
                 )),
                 write_state: WriteState::default(),
                 dscp_handle: None,
-                conn_map_cmd_tx,
                 cid_generator: None,
                 #[cfg(feature = "perf-quic-listener-metrics")]
                 init_rx_time: None,
                 metrics: DefaultMetrics,
                 handshake_info: HandshakeInfo::new(Instant::now(), None),
+                active_conn_guard: GaugeGuard::new(
+                    DefaultMetrics.connections_in_memory(),
+                ),
             },
             Close {
                 work_loop_result: Ok(()),
