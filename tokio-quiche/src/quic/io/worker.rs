@@ -1441,10 +1441,13 @@ mod doq_close_tests {
 
     use super::*;
     use crate::doq::test_utils::default_quiche_config;
+    use crate::doq::test_utils::submit;
+    use crate::doq::test_utils::DoqClientDriverTestHelper;
     use crate::doq::test_utils::DoqDriverTestHelper;
     use crate::doq::test_utils::Pipe;
     use crate::doq::DoqError;
     use crate::doq::DoqEvent;
+    use crate::doq::DoqResponse;
     use crate::doq::DoqServerDriver;
     use crate::metrics::DefaultMetrics;
     use crate::quic::HandshakeInfo;
@@ -1631,6 +1634,114 @@ mod doq_close_tests {
             drop(running);
             assert!(pipe.server.local_error().is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn doq_client_resumes_parked_query_without_packets() {
+        // Step 1: create an established client with room for one response
+        // item per query. Send one query to the server-role peer.
+        let mut helper = DoqClientDriverTestHelper::new(1).unwrap();
+        let mut query = submit(&helper, b"q");
+        helper.advance_and_run_loop().unwrap();
+        let (id, data) = helper.peer_next_query().unwrap();
+        assert_eq!(data, b"q".to_vec());
+
+        // Step 2: the peer sends two responses and FIN. The client driver
+        // reads the packets. The first response fills the channel, so the
+        // stream parks. The second response and FIN stay in quiche.
+        helper.peer_send_response(id, b"r1", false).unwrap();
+        helper.peer_send_response(id, b"r2", true).unwrap();
+        helper.advance().unwrap();
+        helper.work_loop_iter().unwrap();
+
+        // Step 3: move the connection and the driver into a real `IoWorker`.
+        let DoqClientDriverTestHelper {
+            mut pipe, driver, ..
+        } = helper;
+        let path = pipe.client.path_stats().next().unwrap();
+        let stats =
+            Arc::new(Mutex::new(QuicConnectionStats::from_conn(&pipe.client)));
+        let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
+        let (conn_map_cmd_tx, _conn_map_cmd_rx) = mpsc::unbounded_channel();
+        let (_incoming_tx, incoming_pkt_receiver) = IncomingPacketReceiver::new(
+            &pipe.client.source_id(),
+            conn_map_cmd_tx,
+        );
+        let mut worker = IoWorker::new(
+            IoWorkerParams {
+                socket: MaybeConnectedSocket::new(ReadySend),
+                shutdown_tx,
+                cfg: WriterConfig {
+                    peer_addr: path.peer_addr,
+                    local_addr: path.local_addr,
+                    with_gso: false,
+                    pacing_offload: false,
+                    with_pktinfo: false,
+                    pool_send_buffer: false,
+                },
+                audit_log_stats: Arc::new(QuicAuditStats::new(
+                    pipe.client.source_id().to_vec(),
+                )),
+                write_state: WriteState::default(),
+                dscp_handle: None,
+                cid_generator: None,
+                #[cfg(feature = "perf-quic-listener-metrics")]
+                init_rx_time: None,
+                metrics: DefaultMetrics,
+                handshake_info: HandshakeInfo::new(Instant::now(), None),
+                active_conn_guard: GaugeGuard::new(
+                    DefaultMetrics.connections_in_memory(),
+                ),
+            },
+            RunningApplication,
+        );
+        let mut context = ConnectionStageContext {
+            in_pkt: None,
+            application: driver,
+            incoming_pkt_receiver,
+            stats,
+            connection_hook: None,
+        };
+        let mut running =
+            Box::pin(worker.work_loop(&mut pipe.client, &mut context));
+        let wakes = Arc::new(WakeCounter(AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        // Step 4: the worker goes idle. The test never sends a packet
+        // through `_incoming_tx`. Every poll below is non-blocking, so no
+        // timer runs between the steps.
+        assert!(running.as_mut().poll(&mut cx).is_pending());
+
+        // Step 5: the application reads the first response. This frees the
+        // only slot, and the wake count must grow at once. Only the parked
+        // stream can cause this wake.
+        let before = wakes.0.load(Ordering::SeqCst);
+        assert_eq!(
+            query.next_response().now_or_never(),
+            Some(Some(Ok(DoqResponse::Message(b"r1".to_vec()))))
+        );
+        assert!(wakes.0.load(Ordering::SeqCst) > before);
+
+        // Step 6: the worker resumes the stream and the second response
+        // arrives. The channel is full again, so the FIN waits for a slot.
+        // The next read wakes the worker again.
+        assert!(running.as_mut().poll(&mut cx).is_pending());
+        let before = wakes.0.load(Ordering::SeqCst);
+        assert_eq!(
+            query.next_response().now_or_never(),
+            Some(Some(Ok(DoqResponse::Message(b"r2".to_vec()))))
+        );
+        assert!(wakes.0.load(Ordering::SeqCst) > before);
+
+        // Step 7: the worker resumes the stream again and `Finished` arrives.
+        assert!(running.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            query.next_response().now_or_never(),
+            Some(Some(Ok(DoqResponse::Finished)))
+        );
+        drop(running);
+        assert!(pipe.client.local_error().is_none());
     }
 
     impl DatagramSocketSend for PendingSend {
