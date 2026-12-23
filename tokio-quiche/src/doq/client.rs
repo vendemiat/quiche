@@ -462,19 +462,8 @@ impl DoqClientController {
 /// [RFC 9250, Section 4.3.3] protocol-error rules. An application that talks
 /// to many servers owns a pool of clients.
 ///
-/// # Flow control
-///
-/// Unread response bytes of parked streams share the connection flow-control
-/// window. Size the connection window `W` so that `W >= k * S`. Here `k` is
-/// the number of streams that can park at once and `S` is the per-stream
-/// window. Otherwise all streams can stall. A query whose response channel is
-/// full parks only that stream.
-///
-/// # Lifetime
-///
-/// The connection ends when the controller drops, when the application calls
-/// [`DoqClientController::close_connection`], or when the transport fails.
-/// The IO worker owns the driver and drops it when the connection ends.
+/// The IO worker owns the driver and drops it when the connection ends. To
+/// close the connection, use [`DoqClientController`].
 ///
 /// [RFC 9250, Section 4.3.3]: https://datatracker.ietf.org/doc/html/rfc9250#section-4.3.3
 pub struct DoqClientDriver {

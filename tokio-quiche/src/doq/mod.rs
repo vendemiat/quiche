@@ -256,20 +256,31 @@
 //!
 //! let mut settings = QuicSettings::default();
 //! settings.alpn = vec![DOQ_ALPN.to_vec()];
+//! settings.verify_peer = true;
 //! settings.enable_dgram = false;
 //! settings.max_idle_timeout = Some(Duration::from_secs(30));
 //! settings.initial_max_data = 1_048_576;
 //! settings.initial_max_stream_data_bidi_local = 65_537;
+//! settings.max_stream_window = 65_537;
 //! settings.initial_max_streams_bidi = 0;
 //! settings.initial_max_streams_uni = 0;
 //! ```
+//!
+//! `verify_peer` is `false` by default, and the client then accepts any server
+//! certificate. Set it to `true`. With no TLS credentials, as below, the
+//! client verifies the server certificate against the default CA certificates
+//! of the TLS library. For the window sizes, see
+//! [Size the flow-control windows](#size-the-flow-control-windows).
 //!
 //! Call [`DoqClientDriver::new`] to create a driver and its paired
 //! [`DoqClientController`]. The capacity sets the size of each query's
 //! response queue. Then pass the driver to
 //! [`connect_with_config`](crate::quic::connect_with_config). The future
 //! resolves after the handshake. Connect `socket` to the server address
-//! first. The IO worker then owns the QUIC connection and the driver:
+//! first, and use one UDP socket for each connection. Pass the server DNS
+//! name as `host`, so that TLS checks the certificate against this name. With
+//! `None`, TLS does not check the name. The IO worker then owns the QUIC
+//! connection and the driver:
 //!
 //! ```no_run
 //! use tokio::net::UdpSocket;
@@ -296,6 +307,16 @@
 //!     Ok((connection, controller))
 //! }
 //! ```
+//!
+//! A failed handshake returns an error. If the connection closed before the
+//! handshake completed, the error carries
+//! [`HandshakeClosed`](crate::quic::HandshakeClosed). `handshake_timeout` does
+//! not limit a client handshake. To set a limit, put a timeout around the
+//! connect call.
+//!
+//! The driver sends no keepalive. An idle connection closes after the smaller
+//! of the two `max_idle_timeout` values. If one endpoint disables its timeout,
+//! the other value applies.
 //!
 //! The controller gives out query senders, sends close commands, and keeps
 //! the connection open. Dropping the controller closes the connection with
@@ -366,6 +387,50 @@
 //!     Err("the connection ended".into())
 //! }
 //! ```
+//!
+//! ## Size the flow-control windows
+//!
+//! When a query's response queue is full, the driver stops reading that
+//! stream. The unread bytes count against the connection flow-control window,
+//! which all streams share. If these bytes fill the window, the server cannot
+//! send response data on any stream.
+//!
+//! These [`QuicSettings`](crate::settings::QuicSettings) fields control the
+//! windows:
+//!
+//! | Field | Effect |
+//! |---|---|
+//! | `initial_max_data` | Connection window at the start. |
+//! | `max_connection_window` | Limit for growth of the connection window. |
+//! | `initial_max_stream_data_bidi_local` | Window of each query at the start. |
+//! | `max_stream_window` | Limit for growth of each query's window. |
+//!
+//! quiche increases the windows only while the application reads responses.
+//! To prevent a stall in all cases, set `initial_max_data` larger than the
+//! number of queries that can have a full queue at once, multiplied by
+//! `max_stream_window`. The settings example allows 15 such queries. Do not
+//! set a growth limit below its initial value. The driver does not check these
+//! settings.
+//!
+//! ## Handle failures and close
+//!
+//! | Signal | Meaning |
+//! |---|---|
+//! | [`DoqResponse::Finished`] | The response stream is complete. |
+//! | [`DoqResponse::Reset`] | The server reset the query. |
+//! | `Err(`[`StreamFailed`]`)` | This query failed; the connection is open. |
+//! | `None` before a terminal item | The connection ended. |
+//! | [`TrySendQueryError::Closed`] | The connection accepts no more queries. |
+//!
+//! The connection ends when the application closes it or drops the controller,
+//! when the server closes it, when the idle timeout expires, or after a
+//! protocol or transport error.
+//!
+//! `None` does not show if the server processed the query. To read the close
+//! codes, await [`DoqClientController::closed`], then call
+//! [`QuicConnection::audit_log_stats`](crate::QuicConnection::audit_log_stats).
+//! A timeout around the `query` function above drops its [`DoqQuery`], and the
+//! drop cancels the query.
 //!
 //! [RFC 9250, Section 4]: https://datatracker.ietf.org/doc/html/rfc9250#section-4
 //! [RFC 9250, Section 4.3.3]: https://datatracker.ietf.org/doc/html/rfc9250#section-4.3.3
