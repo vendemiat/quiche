@@ -2353,6 +2353,79 @@ mod tests {
         );
     }
 
+    /// Send a complete query with FIN, then a reset of the same stream. The
+    /// reset arrives in one of two states:
+    ///
+    /// 1. The server has read the query and FIN. `poll` reports no reset, and
+    ///    the server can still send the response.
+    /// 2. The server has not read the query. `poll` reports the reset and no
+    ///    query, and the server resets its side of the stream.
+    ///
+    /// Send the RESET_STREAM frame directly, because `stream_shutdown` sends
+    /// no frame after the peer has acknowledged all the data.
+    #[test]
+    fn reset_after_query_fin_is_reported_only_before_the_query_is_read() {
+        for query_read in [true, false] {
+            let mut config = doq_config();
+            let mut pipe = Pipe::with_config(&mut config).unwrap();
+            pipe.handshake().unwrap();
+
+            let mut client = Connection::with_transport(&pipe.client).unwrap();
+            let mut server = Connection::with_transport(&pipe.server).unwrap();
+
+            let stream_id =
+                client.send_query(&mut pipe.client, b"hello").unwrap();
+            pipe.advance().unwrap();
+
+            if query_read {
+                assert_eq!(
+                    server.poll(&mut pipe.server),
+                    Ok((stream_id, Event::Query {
+                        data: b"hello".to_vec(),
+                        is_0rtt: false,
+                    }))
+                );
+            }
+
+            let frames = [crate::frame::Frame::ResetStream {
+                stream_id,
+                error_code: 42,
+                final_size: framed(b"hello").len() as u64,
+            }];
+            let mut buf = [0; 65535];
+            pipe.send_pkt_to_server(
+                crate::packet::Type::Short,
+                &frames,
+                &mut buf,
+            )
+            .unwrap();
+            assert_eq!(pipe.server.stats().reset_stream_count_remote, 1);
+
+            if query_read {
+                assert_eq!(server.poll(&mut pipe.server), Err(Error::Done));
+                server
+                    .send_response(&mut pipe.server, stream_id, b"resp", true)
+                    .unwrap();
+                pipe.advance().unwrap();
+                assert_eq!(
+                    client.recv_response(&mut pipe.client, stream_id),
+                    Ok(DoqResponse::Message(b"resp".to_vec()))
+                );
+            } else {
+                assert_eq!(
+                    server.poll(&mut pipe.server),
+                    Ok((stream_id, Event::Reset(42)))
+                );
+                assert_eq!(server.poll(&mut pipe.server), Err(Error::Done));
+                pipe.advance().unwrap();
+                assert_eq!(
+                    client.recv_response(&mut pipe.client, stream_id),
+                    Ok(DoqResponse::Reset(42))
+                );
+            }
+        }
+    }
+
     #[test]
     fn is_0rtt_captured_correctly() {
         let mut config = doq_config();

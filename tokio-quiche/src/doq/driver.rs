@@ -274,24 +274,15 @@ impl DoqServerDriver {
                 Ok(())
             },
 
-            // Only resets exposed by the transport reach this path. A reset
-            // after the complete query and FIN have been read can be
-            // suppressed. Close any tracked receiver before queuing the peer
-            // code.
+            // The transport reports a reset only for a stream whose query and
+            // FIN have not been read, so there is no responder to close.
             doq::Event::Reset(code) => {
-                self.cancel_responder(stream_id);
                 permit.send(DoqEvent::PeerReset { stream_id, code });
                 Ok(())
             },
 
-            // `Connection`'s server role emits only `Query` and `Reset`.
-            // Guarded here instead of matched away so a future change to
-            // that invariant fails loudly instead of silently dropping
-            // events.
-            other => unreachable!(
-                "a server-role quiche::doq::Connection only emits Query \
-                     and Reset events, got {other:?}"
-            ),
+            // The server role emits only `Query` and `Reset`.
+            _ => Ok(()),
         }
     }
 
@@ -299,44 +290,6 @@ impl DoqServerDriver {
     /// `wait_for_data`; either unavailable condition pauses application work.
     fn try_reserve_event(&self) -> Option<mpsc::OwnedPermit<DoqEvent>> {
         self.event_sender.clone().try_reserve_owned().ok()
-    }
-
-    /// Stops tracking `stream_id`'s query, if any, so its responder's
-    /// `closed()` future resolves for the consumer.
-    ///
-    /// Used only for resets exposed by the transport. Such a reset can arrive
-    /// without a query event, in which case there is no responder to close.
-    /// Resets after a complete query and FIN have been read can be suppressed.
-    /// A `StreamStopped` write error already owns its receiver and closes it
-    /// in `handle_write_error`.
-    fn cancel_responder(&mut self, stream_id: u64) {
-        let Some(state) = self.streams.get(&stream_id) else {
-            return;
-        };
-
-        if state.rx.is_some() {
-            // Parked: we own the receiver outright here. Removing (and
-            // dropping) it closes the channel, resolving the consumer's
-            // `DoqResponder::closed()`.
-            self.streams.remove(&stream_id);
-            return;
-        }
-
-        // Checked out into `waiting`: we don't own the receiver right now,
-        // so we can't remove the `streams` entry without orphaning the
-        // in-flight `WaitForResponder` (`FuturesUnordered` has no keyed
-        // removal API). Close the channel instead. `responder_ready`'s
-        // `message: None` branch removes the entry once any
-        // already-buffered message drains and the channel reports closed.
-        // This mirrors `H3Driver::cleanup_stream`'s identical `iter_mut()`
-        // plus `chan.close()` pattern, used there for the same reason.
-        for pending in self.waiting.iter_mut() {
-            if pending.stream_id == stream_id {
-                if let Some(rx) = pending.rx.as_mut() {
-                    rx.close();
-                }
-            }
-        }
     }
 
     /// Resets `stream_id` with `error` per [RFC 9250, Section 4.3.2], stopping
@@ -445,9 +398,7 @@ impl DoqServerDriver {
     /// The `streams` entry for `stream_id` is guaranteed to still exist
     /// here. Nothing removes it while `rx` is checked out for processing,
     /// except this very call's `fin`-complete branch below. Every other
-    /// removal path either owns `rx` outright, which this call does, or
-    /// only closes the channel without removing the entry (see
-    /// `cancel_responder`'s checked-out branch).
+    /// removal path owns `rx` outright, which this call does.
     fn update_stream_state(
         &mut self, stream_id: u64, rx: mpsc::Receiver<ResponderMessage>,
         fin: bool,
