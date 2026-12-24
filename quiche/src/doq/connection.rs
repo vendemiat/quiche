@@ -33,7 +33,6 @@
 //! itself.
 
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::fmt;
 
 use bytes::BufMut;
@@ -404,7 +403,6 @@ pub struct Connection {
     is_server: bool,
     next_query_stream_id: u64,
     streams: HashMap<u64, StreamState>,
-    pending: VecDeque<(u64, Event)>,
 }
 
 impl Connection {
@@ -420,7 +418,6 @@ impl Connection {
             is_server: conn.is_server(),
             next_query_stream_id: 0,
             streams: HashMap::new(),
-            pending: VecDeque::new(),
         })
     }
 
@@ -445,10 +442,6 @@ impl Connection {
             return Err(Error::Done);
         }
 
-        if let Some(ev) = self.pending.pop_front() {
-            return Ok(ev);
-        }
-
         for stream_id in conn.readable() {
             if !self.is_server {
                 if let Some(ev) = self.poll_client_stream(conn, stream_id)? {
@@ -459,20 +452,9 @@ impl Connection {
             }
 
             match self.process_readable_stream(conn, stream_id) {
-                Ok(events) if events.is_empty() => continue,
+                Ok(Some(ev)) => return Ok((stream_id, ev)),
 
-                Ok(mut events) => {
-                    // `events` is never empty here; the first event is
-                    // returned immediately and the rest queued so the next
-                    // `poll()` call returns them without needing `stream_id`
-                    // to be readable again (its bytes have already been
-                    // drained from the QUIC layer into our own buffer).
-                    let first = events.remove(0);
-                    for ev in events {
-                        self.pending.push_back((stream_id, ev));
-                    }
-                    return Ok((stream_id, first));
-                },
+                Ok(None) => continue,
 
                 Err(Error::ProtocolError) => return fail_protocol_error(conn),
 
@@ -1053,15 +1035,15 @@ impl Connection {
 
     /// Server-role stream classification and reassembly. Reads and
     /// reassembles any newly available bytes on `stream_id` and returns the
-    /// resulting events (possibly none, if no complete message is ready yet).
+    /// resulting event, or `None` if no complete message is ready yet.
     fn process_readable_stream<F: BufFactory>(
         &mut self, conn: &mut crate::Connection<F>, stream_id: u64,
-    ) -> Result<Vec<Event>> {
+    ) -> Result<Option<Event>> {
         // DoQ servers never open streams of their own; a readable
         // locally-initiated stream can't happen in practice and isn't
         // ours to process.
         if is_local(stream_id, self.is_server) {
-            return Ok(Vec::new());
+            return Ok(None);
         }
 
         // Clients MUST send queries on a bidirectional stream per
@@ -1073,7 +1055,7 @@ impl Connection {
         }
 
         if let Some(error) = self.read_stream(conn, stream_id)? {
-            return Ok(vec![Event::Reset(error)]);
+            return Ok(Some(Event::Reset(error)));
         }
 
         self.drain_server_stream(stream_id)
@@ -1193,14 +1175,14 @@ impl Connection {
     /// back until STREAM FIN arrives (see the module docs) so a truncated
     /// message or a second query on the same stream is rejected as a
     /// protocol error instead of surfaced.
-    fn drain_server_stream(&mut self, stream_id: u64) -> Result<Vec<Event>> {
+    fn drain_server_stream(&mut self, stream_id: u64) -> Result<Option<Event>> {
         let state = match self.streams.get_mut(&stream_id) {
             Some(s) => s,
-            None => return Ok(Vec::new()),
+            None => return Ok(None),
         };
 
         if state.event_triggered || !state.fin_received {
-            return Ok(Vec::new());
+            return Ok(None);
         }
 
         // STREAM FIN before a full message arrived is a truncated message per
@@ -1214,10 +1196,10 @@ impl Connection {
         let data = state.take_message();
         state.event_triggered = true;
 
-        Ok(vec![Event::Query {
+        Ok(Some(Event::Query {
             data,
             is_0rtt: state.is_0rtt,
-        }])
+        }))
     }
 }
 
