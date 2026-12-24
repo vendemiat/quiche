@@ -30,6 +30,12 @@ use crate::fixtures::TEST_CERT_FILE;
 use crate::fixtures::TEST_KEY_FILE;
 
 use bytes::Bytes;
+use domain::base::iana::Class;
+use domain::base::iana::Rcode;
+use domain::base::Message;
+use domain::base::MessageBuilder;
+use domain::base::Name;
+use domain::base::Rtype;
 use futures::StreamExt;
 use tokio::time::timeout;
 use tokio_quiche::doq::DoqClientController;
@@ -40,6 +46,7 @@ use tokio_quiche::doq::DoqEvent;
 use tokio_quiche::doq::DoqResponse;
 use tokio_quiche::doq::DoqServerDriver;
 use tokio_quiche::doq::DOQ_ALPN;
+use tokio_quiche::doq::DOQ_PORT;
 use tokio_quiche::listen;
 use tokio_quiche::metrics::DefaultMetrics;
 use tokio_quiche::quic::connect_with_config;
@@ -239,5 +246,135 @@ async fn public_client_round_trip_through_server_driver() -> QuicResult<()> {
         .await
         .expect("end of query should arrive");
     assert!(item.is_none());
+    Ok(())
+}
+
+/// Builds a DNS query for a record type of the root zone. DoQ requires
+/// Message ID 0.
+fn root_zone_query(qtype: Rtype) -> Bytes {
+    let mut builder = MessageBuilder::new_vec();
+    builder.header_mut().set_id(0);
+    let mut question = builder.question();
+    question
+        .push((Name::<Vec<u8>>::root(), qtype, Class::IN))
+        .expect("question should fit");
+    Bytes::from(question.finish())
+}
+
+/// Returns a UDP socket connected to `host`. Uses IPv6 if the name lookup
+/// returns an IPv6 address and the system has a route to it. Uses IPv4
+/// otherwise.
+async fn connect_udp(
+    host: &str, port: u16,
+) -> std::io::Result<tokio::net::UdpSocket> {
+    let mut addrs: Vec<_> =
+        tokio::net::lookup_host((host, port)).await?.collect();
+    // Try the IPv6 addresses first: `false` sorts before `true`.
+    addrs.sort_by_key(|addr| addr.is_ipv4());
+
+    let mut result = Err(std::io::ErrorKind::AddrNotAvailable.into());
+    for addr in addrs {
+        let local = if addr.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        // `connect` sends no packets. It fails if there is no route.
+        result = async {
+            let socket = tokio::net::UdpSocket::bind(local).await?;
+            socket.connect(addr).await?;
+            Ok(socket)
+        }
+        .await;
+        if result.is_ok() {
+            break;
+        }
+    }
+    result
+}
+
+/// The async client works with a public DoQ server. It sends two queries on
+/// one connection before it reads a response. Each query gets its own
+/// authoritative answer, then `Finished`.
+///
+/// The server is `h.root-servers.net`, so the test asks for records of the
+/// root zone. The test needs access to UDP port 853 on the Internet. Run it
+/// with `--ignored`.
+#[tokio::test]
+#[ignore = "needs Internet access to h.root-servers.net on UDP port 853"]
+async fn interop_root_server_answers_concurrent_queries() -> QuicResult<()> {
+    const SERVER: &str = "h.root-servers.net";
+    let wait = Duration::from_secs(10);
+
+    let socket = connect_udp(SERVER, DOQ_PORT).await?;
+
+    // The default CA certificates do not include the issuer of the server
+    // certificate, so the test cannot verify the server.
+    let mut settings = doq_settings();
+    settings.verify_peer = false;
+    let params = ConnectionParams::new_client(settings, None, Hooks::default());
+    let (driver, controller) = DoqClientDriver::new(4)?;
+    let connection = timeout(
+        wait,
+        connect_with_config(
+            Socket::try_from(socket)?,
+            Some(SERVER),
+            &params,
+            driver,
+        ),
+    )
+    .await
+    .expect("handshake should finish")?;
+
+    // Send both queries before reading a response.
+    let sender = controller.query_sender();
+    timeout(wait, sender.ready())
+        .await
+        .expect("ready() should resolve")?;
+    let mut queries = Vec::new();
+    for qtype in [Rtype::SOA, Rtype::NS] {
+        let query = sender
+            .try_send_query(root_zone_query(qtype))
+            .expect("query should be accepted");
+        queries.push((qtype, query));
+    }
+
+    for (qtype, mut query) in queries {
+        let item = timeout(wait, query.next_response())
+            .await
+            .expect("response should arrive");
+        let Some(Ok(DoqResponse::Message(data))) = item else {
+            panic!("expected a {qtype} response message, got {item:?}");
+        };
+
+        // The response must answer this query and not the other one.
+        let message = Message::from_octets(data).expect("valid DNS header");
+        assert_eq!(message.header().id(), 0);
+        assert!(message.header().qr());
+        assert!(message.header().aa());
+        assert_eq!(message.header().rcode(), Rcode::NOERROR);
+        let question = message.sole_question().expect("one question");
+        assert!(question.qname().is_root());
+        assert_eq!(question.qtype(), qtype);
+        assert!(message.header_counts().ancount() > 0);
+
+        // A query that is not a zone transfer has one response.
+        let item = timeout(wait, query.next_response())
+            .await
+            .expect("finish should arrive");
+        assert!(matches!(item, Some(Ok(DoqResponse::Finished))));
+    }
+
+    // The connection is still open. Close it without an error.
+    let audit = connection.audit_log_stats().clone();
+    assert_eq!(audit.sent_conn_close_application_error_code(), -1);
+    controller.close_connection(DoqError::NoError, Vec::new());
+    timeout(wait, controller.closed())
+        .await
+        .expect("closed() should resolve after close_connection()");
+    assert_eq!(
+        audit.sent_conn_close_application_error_code(),
+        DoqError::NoError.to_wire() as i64
+    );
     Ok(())
 }
