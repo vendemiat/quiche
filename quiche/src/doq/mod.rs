@@ -83,19 +83,18 @@
 //! On the client, prepare a DNS query and call [`Connection::send_query`].
 //! This opens a query stream, adds the length prefix, and tries to write the
 //! query and FIN to QUIC. Save the returned stream ID to match later events
-//! to the query. Here, `transport` is a mutable reference to an established
-//! QUIC client connection. `query` contains a DNS message prepared by
-//! application code:
+//! to the query. Pass the existing DoQ connection as `doq_conn` and its
+//! established QUIC client connection as `quic_conn`. Application code
+//! prepares the DNS message in `query`.
 //!
 //! ```no_run
 //! use quiche::doq;
 //!
 //! fn send_query(
-//!     transport: &mut quiche::Connection, query: &[u8],
+//!     doq_conn: &mut doq::Connection, quic_conn: &mut quiche::Connection,
+//!     query: &[u8],
 //! ) -> doq::Result<u64> {
-//!     let mut connection = doq::Connection::with_transport(transport)?;
-//!     let stream_id = connection.send_query(transport, query)?;
-//!     Ok(stream_id)
+//!     doq_conn.send_query(quic_conn, query)
 //! }
 //! ```
 //!
